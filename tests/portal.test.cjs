@@ -8,7 +8,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { parseHTML } = require('linkedom');
 
-const portalRoot = path.resolve(__dirname, '../hotspot');
+const portalRoot = path.resolve(__dirname, '../hot');
 const source = (name) => fs.readFileSync(path.join(portalRoot, name), 'utf8');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -120,6 +120,7 @@ test('a RouterOS logged-in="no" response keeps the login form visible', async ()
   assert.equal(app.requests[0].method, 'GET');
   assert.equal(app.requests[0].url.searchParams.get('var'), 'callBack');
   assert.equal(app.$('connection-label').textContent, 'بوابة الشبكة');
+  assert.equal(app.$('connection-mode').hidden, true);
 });
 
 test('speed selection and the update-blocking switch announce their current choices', async () => {
@@ -134,7 +135,7 @@ test('speed selection and the update-blocking switch announce their current choi
   assert.equal(app.$('login-domain').value, '10M/20M|*yes**');
 });
 
-test('quick links open their initially collapsed destination panels', async () => {
+test('quick links open one service view at a time without authenticating or expanding the other panels', async () => {
   const app = harness();
   await app.settle();
   for (const id of ['packages', 'qr-section', 'sales-section', 'help']) {
@@ -143,7 +144,38 @@ test('quick links open their initially collapsed destination panels', async () =
     assert.ok(anchor, 'Missing quick link for ' + id);
     anchor.dispatchEvent(new app.window.Event('click', { bubbles: true, cancelable: true }));
     assert.equal(app.$(id).open, true);
+    assert.equal(app.document.body.classList.contains('panel-view'), true);
+    for (const other of app.document.querySelectorAll('.content-panel')) {
+      if (other.id !== id) assert.equal(Boolean(other.open), false, other.id + ' must stay closed');
+    }
   }
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.requests[0].method, 'GET');
+});
+
+test('the service back button and Escape both restore the compact login view', async () => {
+  const app = harness();
+  await app.settle();
+  const open = (id) => app.document.querySelector('a[data-open-panel="' + id + '"]')
+    .dispatchEvent(new app.window.Event('click', { bubbles: true, cancelable: true }));
+  const assertHome = () => {
+    assert.equal(app.document.body.classList.contains('panel-view'), false);
+    assert.equal(app.$('login-panel').hidden, false);
+    assert.equal(app.$('status-panel').hidden, true);
+    for (const panel of app.document.querySelectorAll('.content-panel')) assert.equal(Boolean(panel.open), false);
+    assert.equal(app.requests.length, 1);
+  };
+  open('packages');
+  const back = app.$('packages').querySelector('.panel-back');
+  assert.ok(back, 'The service panel needs a visible return control');
+  assert.equal(back.type, 'button');
+  back.dispatchEvent(new app.window.Event('click', { bubbles: true, cancelable: true }));
+  assertHome();
+  open('help');
+  const escape = new app.window.Event('keydown', { bubbles: true, cancelable: true });
+  escape.key = 'Escape';
+  app.document.dispatchEvent(escape);
+  assertHome();
 });
 
 test('PAP uses POST body encoding and retains the original speed|block-updates protocol', async () => {
@@ -166,6 +198,32 @@ test('PAP uses POST body encoding and retains the original speed|block-updates p
   assert.equal(app.$('status-panel').hidden, false);
   assert.equal(app.$('password').value, '');
 });
+
+for (const origin of ['http://h.net', 'http://172.26.1.1']) {
+  test('native login, status and logout stay on the opened gateway ' + origin, async () => {
+    const gatewayLinks = { loginUrl: 'http://h.net/login', statusUrl: 'http://h.net/status', logoutUrl: 'http://h.net/logout' };
+    const app = harness({ href: origin + '/index.html', respond: (request) => {
+      if (request.url.pathname === '/logout') return reply({ ...gatewayLinks, action: 'onLoggedOut', loggedIn: 'no' });
+      if (request.url.pathname === '/status') return reply({ ...gatewayLinks, action: 'onStatusQuery', loggedIn: 'yes', username: 'native-card' });
+      if (request.method === 'POST') return reply({ ...gatewayLinks, action: 'onLoggedIn', loggedIn: 'yes' });
+      return reply(gatewayLinks);
+    } });
+    await app.settle();
+    await app.submit('native-card', 'native-password');
+    assert.equal(app.$('status-panel').hidden, false);
+    await app.click('logout-button');
+    assert.equal(app.$('login-panel').hidden, false);
+    assert.equal(app.$('status-panel').hidden, true);
+    assert.deepEqual(app.requests.map((request) => request.method + ' ' + request.url.pathname), [
+      'GET /login', 'GET /login', 'POST /login', 'GET /status', 'POST /logout'
+    ]);
+    for (const request of app.requests) {
+      assert.equal(request.url.origin, origin);
+      assert.equal(request.init.credentials, 'same-origin');
+      assert.equal(request.url.searchParams.has('password'), false);
+    }
+  });
+}
 
 test('five speed choices retain ascending order with VIP fifth after high and medium selected by default', async () => {
   const app = harness();
@@ -193,6 +251,21 @@ test('RouterOS login failure shows the Arabic error, clears secrets, and permits
   app.setResponder(successRoute);
   await app.submit('card-2027', 'correct-secret');
   assert.equal(app.$('status-panel').hidden, false);
+});
+
+test('a contradictory login-success action cannot override an explicit logged-in=no response', async () => {
+  const app = harness({ respond: (request) => request.method === 'POST'
+    ? reply({ action: 'onLoggedIn', loggedIn: 'no' }) : reply() });
+  await app.settle();
+  app.$('save-card').checked = true;
+  await app.submit('unconfirmed-card', 'do-not-save');
+  assert.equal(app.$('login-panel').hidden, false);
+  assert.equal(app.$('status-panel').hidden, true);
+  assert.equal(app.$('login-error').hidden, false);
+  assert.equal(app.$('login-submit').disabled, false);
+  assert.equal(app.values.has('hala2027.cards'), false);
+  assert.equal(app.requests.filter((request) => request.url.pathname === '/status').length, 0);
+  assert.equal(app.requests.filter((request) => request.method === 'POST').length, 1);
 });
 
 test('a timed-out login shows an actionable error and releases the form', async () => {
@@ -293,22 +366,145 @@ test('CHAP decodes octal and hexadecimal bytes before hashing with the actual MD
   assert.equal(request.fields.get('domain'), '2M/4M|*no**');
 });
 
+test('CHAP decodes each original byte once, including escaped backslashes, quotes, controls and boundary spaces', async () => {
+  const vectors = [
+    { id: String.raw`\001`, challenge: String.raw`\134\170\064\061`, idBytes: [1], bytes: [92, 120, 52, 49] },
+    { id: String.raw`\x02`, challenge: [String.raw`\\`, String.raw`\"`, String.raw`\'`, String.raw`\n`, String.raw`\r`, String.raw`\t`, String.raw`\b`, String.raw`\f`, String.raw`\v`].join(''), idBytes: [2], bytes: [92, 34, 39, 10, 13, 9, 8, 12, 11] },
+    { id: ' ', challenge: ' ' + String.raw`\x41` + ' ', idBytes: [32], bytes: [32, 65, 32] },
+    { id: String.raw`\003`, challenge: String.raw`\u0041\u00ff`, idBytes: [3], bytes: [65, 255] }
+  ];
+  for (const vector of vectors) {
+    const password = 'chap-byte-check';
+    const app = harness({ respond: (request) => request.method === 'POST'
+      ? reply({ action: 'onLoginError', loggedIn: 'no', error: 'invalid password' })
+      : reply({}, { id: vector.id, challenge: vector.challenge }) });
+    await app.settle();
+    await app.submit('byte-card', password);
+    const requests = app.requests.filter((request) => request.method === 'POST');
+    assert.equal(requests.length, 1, JSON.stringify(vector));
+    const bytes = Buffer.concat([Buffer.from(vector.idBytes), Buffer.from(password, 'latin1'), Buffer.from(vector.bytes)]);
+    assert.equal(requests[0].fields.get('password'), crypto.createHash('md5').update(bytes).digest('hex'), JSON.stringify(vector));
+  }
+});
+
+test('a manual login refreshes CHAP metadata and uses the latest challenge in one POST', async () => {
+  let probes = 0;
+  const password = 'fresh-secret';
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/status') return successRoute(request);
+    if (request.method === 'POST') return reply({ action: 'onLoggedIn', loggedIn: 'yes' });
+    probes++;
+    return reply({}, { id: String.raw`\001`, challenge: probes === 1 ? String.raw`\020` : String.raw`\040` });
+  } });
+  await app.settle();
+  assert.equal(probes, 1);
+  await app.submit('fresh-card', password);
+  assert.equal(probes, 2);
+  const posts = app.requests.filter((request) => request.method === 'POST');
+  assert.equal(posts.length, 1);
+  const expected = crypto.createHash('md5').update(Buffer.concat([Buffer.from([1]), Buffer.from(password, 'latin1'), Buffer.from([32])])).digest('hex');
+  assert.equal(posts[0].fields.get('password'), expected);
+  assert.equal(app.$('status-panel').hidden, false);
+});
+
+test('repeated submit events while fresh metadata or login is pending do not duplicate authentication', async () => {
+  const metadata = deferred();
+  const authentication = deferred();
+  let probes = 0;
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/status') return successRoute(request);
+    if (request.method === 'POST') return authentication.promise;
+    probes++;
+    return probes === 1 ? reply() : metadata.promise;
+  } });
+  await app.settle();
+  await app.submit('first-card', 'first-password');
+  await app.submit('second-card', 'second-password');
+  assert.equal(probes, 2);
+  assert.equal(app.requests.filter((request) => request.method === 'POST').length, 0);
+  metadata.resolve(reply());
+  await app.settle();
+  const posts = app.requests.filter((request) => request.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].fields.get('username'), 'first-card');
+  assert.equal(posts[0].fields.get('password'), 'first-password');
+  await app.submit('third-card', 'third-password');
+  assert.equal(app.requests.filter((request) => request.method === 'POST').length, 1);
+  authentication.resolve(reply({ action: 'onLoggedIn', loggedIn: 'yes' }));
+  await app.settle();
+  assert.equal(app.$('status-panel').hidden, false);
+  assert.equal(app.requests.filter((request) => request.method === 'POST').length, 1);
+});
+
+test('missing or malformed CHAP metadata never downgrades to posting a plaintext password', async () => {
+  const cases = [
+    { id: '', challenge: String.raw`\001` },
+    { id: String.raw`\001`, challenge: '' },
+    { id: String.raw`\001`, challenge: String.raw`\xG1` },
+    { id: String.raw`\001`, challenge: String.raw`\u0100` },
+    { id: String.raw`\001`, challenge: String.raw`\x01`, remove: 'router-chap-challenge' },
+    { id: String.raw`\001`, challenge: String.raw`\x01`, remove: 'router-chap-id' }
+  ];
+  for (const chap of cases) {
+    const app = harness({ respond: () => {
+      const html = fragment({}, chap);
+      const response = chap.remove ? html.replace(new RegExp('<script[^>]*id="' + chap.remove + '">[^<]*<\\/script>'), '') : html;
+      return { ok: true, status: 200, text: async () => response };
+    } });
+    await app.settle();
+    await app.submit('guarded-card', 'must-not-send-plaintext');
+    assert.equal(app.requests.filter((request) => request.method === 'POST').length, 0, JSON.stringify(chap));
+    assert.equal(app.$('status-panel').hidden, true, JSON.stringify(chap));
+    assert.equal(app.$('login-error').hidden, false, JSON.stringify(chap));
+    assert.notEqual(app.$('login-error').textContent, '', JSON.stringify(chap));
+    assert.equal(app.$('login-submit').disabled, false, JSON.stringify(chap));
+  }
+});
+
+test('native cookie authentication discovered during fresh metadata lookup avoids a redundant credential POST', async () => {
+  let probes = 0;
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/status') return successRoute(request);
+    if (request.method === 'POST') throw new Error('Native cookie already authenticated this client');
+    probes++;
+    return probes === 1 ? reply() : reply({ action: 'onLoggedIn', loggedIn: 'yes', username: 'native-cookie-card' });
+  } });
+  await app.settle();
+  app.$('save-card').checked = true;
+  await app.submit('typed-card', 'unused-password');
+  assert.equal(probes, 2);
+  assert.equal(app.requests.filter((request) => request.method === 'POST').length, 0);
+  assert.equal(app.$('status-panel').hidden, false);
+  assert.equal(app.values.has('hala2027.cards'), false);
+});
+
 test('pasting a username-only QR clears any password left by a previous card without navigating or logging in', async () => {
   const app = harness();
   await app.settle();
+  const openQR = () => app.document.querySelector('a[data-open-panel="qr-section"]')
+    .dispatchEvent(new app.window.Event('click', { bubbles: true, cancelable: true }));
+  openQR();
+  assert.equal(app.document.body.classList.contains('panel-view'), true);
   app.$('password').value = 'stale-secret';
   app.$('qr-input').value = 'next-card';
   await app.click('qr-apply');
   assert.equal(app.$('username').value, 'next-card');
   assert.equal(app.$('password').value, '');
   assert.equal(app.$('qr-input').value, '');
+  assert.equal(app.document.body.classList.contains('panel-view'), false);
+  assert.equal(app.$('qr-section').open, false);
+  assert.equal(app.$('login-panel').hidden, false);
+  assert.equal(app.$('status-panel').hidden, true);
   assert.equal(app.requests.length, 1);
+  openQR();
   app.$('qr-input').value = 'https://unknown.example/?username=qr-user&password=a%2Bb%26c';
   await app.click('qr-apply');
   assert.equal(app.$('username').value, 'qr-user');
   assert.equal(app.$('password').value, 'a+b&c');
   assert.equal(app.$('password-fields').hidden, false);
   assert.equal(app.$('password-fields').closest('details').open, true);
+  assert.equal(app.document.body.classList.contains('panel-view'), false);
+  assert.equal(app.$('qr-section').open, false);
   assert.equal(app.requests.length, 1);
 });
 
@@ -323,15 +519,52 @@ test('preview mode clearly labels demonstration data and never contacts the rout
   const app = harness({ href: 'http://hotspot.test/index.html?preview=1', respond: () => { throw new Error('Preview must not fetch'); } });
   await app.settle();
   assert.match(app.$('portal-notice').textContent, /تجريبية/);
+  assert.equal(app.$('connection-mode').hidden, false);
+  assert.match(app.$('connection-mode-label').textContent, /تجريبية|وهمية/);
   app.$('save-card').checked = true;
   await app.submit('demo-card', 'demo-secret');
   assert.match(app.$('connection-label').textContent, /معاينة/);
   assert.match(app.$('status-message').textContent, /لم يتم إنشاء اتصال/);
+  assert.equal(app.$('demo-status-note').hidden, false);
+  assert.match(app.$('demo-status-note').textContent, /تجريبية/);
   assert.equal(app.requests.length, 0);
   assert.equal(app.values.has('hala2027.cards'), false);
   await app.click('logout-button');
   assert.equal(app.$('login-panel').hidden, false);
   assert.equal(app.requests.length, 0);
+});
+
+test('opening index directly as a local file never treats a card as authenticated or contacts a router', async () => {
+  const app = harness({ href: 'file:///downloaded/hot/index.html', respond: () => { throw new Error('A local static page must not fetch'); } });
+  await app.settle();
+  await app.submit('any-card', 'any-password');
+  assert.equal(app.requests.length, 0);
+  assert.equal(app.$('login-panel').hidden, false);
+  assert.equal(app.$('status-panel').hidden, true);
+  assert.match(app.$('portal-notice').textContent, /محلي|الراوتر|الميكروتك/);
+  assert.equal(app.$('connection-mode').hidden, false);
+  assert.match(app.$('connection-mode-label').textContent, /محلي/);
+  assert.equal(app.$('local-preview-link').hidden, false);
+  assert.equal(app.$('local-preview-link').getAttribute('href'), 'preview.html');
+  assert.equal(app.$('demo-status-note').hidden, true);
+  assert.doesNotMatch(app.$('connection-label').textContent, /جلسة متصلة/);
+  assert.equal(app.values.has('hala2027.cards'), false);
+});
+
+test('only an explicit local preview can show a clearly labeled demonstration after one nonempty card submission', async () => {
+  const app = harness({ href: 'file:///downloaded/hot/index.html?preview=1', respond: () => { throw new Error('Explicit preview must not fetch'); } });
+  await app.settle();
+  assert.match(app.$('portal-notice').textContent, /معاينة|تجريبية/);
+  assert.equal(app.$('connection-mode').hidden, false);
+  assert.equal(app.$('local-preview-link').hidden, true);
+  assert.match(app.$('login-submit').textContent, /تجريبية/);
+  await app.submit('one-demo-attempt');
+  assert.equal(app.requests.length, 0);
+  assert.equal(app.$('status-panel').hidden, false);
+  assert.match(app.$('connection-label').textContent, /معاينة/);
+  assert.match(app.$('status-message').textContent, /لم يتم إنشاء اتصال/);
+  assert.equal(app.$('demo-status-note').hidden, false);
+  assert.equal(app.values.has('hala2027.cards'), false);
 });
 
 test('a stale status response cannot reopen a session after a successful logout', async () => {
@@ -375,7 +608,7 @@ test('ordinary logout revokes native auto-login while retaining locally saved ca
   assert.equal(app.$('saved-cards-row').hidden, false);
   assert.equal(app.$('login-panel').hidden, false);
   assert.match(app.$('portal-notice').textContent, /قطع الاتصال/);
-  assert.equal(app.requests.filter((request) => request.url.pathname === '/login' && request.method === 'GET').length, 1);
+  assert.equal(app.requests.filter((request) => request.url.pathname === '/login' && request.method === 'GET').length, 2);
 });
 
 test('a logout response without confirmed disconnection keeps the session and saved cards visible', async () => {

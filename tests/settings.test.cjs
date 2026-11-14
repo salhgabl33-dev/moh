@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { parseHTML } = require('linkedom');
-const portalRoot = path.resolve(__dirname, '../hotspot');
+const portalRoot = path.resolve(__dirname, '../hot');
 const source = (name) => fs.readFileSync(path.join(portalRoot, name), 'utf8');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 

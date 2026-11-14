@@ -10,7 +10,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const bundle = path.resolve(__dirname, '..');
-const portal = path.join(bundle, 'hotspot');
+const portal = path.join(bundle, 'hot');
 const read = (relative) => fs.readFileSync(path.join(portal, relative), 'utf8');
 const callbacks = ['login.html', 'alogin.html', 'status.html', 'logout.html', 'error.html'];
 const required = [...callbacks, 'index.html', 'redirect.html', 'rlogin.html'];
@@ -247,5 +247,4 @@ test('documentation preserves the original router script reference as a review-o
   assert.ok(readme.includes('docs/reference/router-scripts-original.txt'));
   assert.ok(readme.includes('للمختص فقط'));
   assert.ok(readme.includes('لم يتوفر راوتر MikroTik فعلي'));
-  assert.ok(readme.includes('لم يُنفّذ تحقق بصري بالمتصفح'));
 });

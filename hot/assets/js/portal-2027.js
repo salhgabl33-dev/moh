@@ -15,7 +15,8 @@
   ["password", "username", "speed"].forEach(function (key) {
     document.cookie = key + "=; Max-Age=0; path=/; SameSite=Lax";
   });
-  var preview = new URLSearchParams(location.search).get("preview") === "1" || location.protocol === "file:";
+  var preview = new URLSearchParams(location.search).get("preview") === "1";
+  var localFile = location.protocol === "file:";
   var state = { loggedIn: false, busy: false, timer: null, polling: false, epoch: 0, selectedSpeed: "", username: "", chapId: "", challenge: "", loginUrl: "/login", statusUrl: "/status", logoutUrl: "/logout", dst: "" };
   var actions = ["onLoginStart", "onLoginError", "onLoggedIn", "onLoggedOut", "onStatusQuery"];
   var speeds = (config.speedOptions || []).filter(function (s) { return s.visible && /^\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?$/.test(s.value); });
@@ -40,7 +41,33 @@
     return clean;
   }
   function decode(value) { try { return decodeURIComponent(value || ""); } catch (_) { return value || ""; } }
-  function chapBytes(value) { return value.replace(/\\([0-7]{1,3})/g, function (_, n) { return String.fromCharCode(parseInt(n, 8)); }).replace(/\\x([\da-f]{2})/gi,function (_,n) { return String.fromCharCode(parseInt(n,16)); }); }
+  // Decode RouterOS's JavaScript byte escapes once; decoded bytes are never rescanned.
+  function chapBytes(value) {
+    var result="", controls={n:"\n",r:"\r",t:"\t",b:"\b",f:"\f",v:"\v"};
+    for(var i=0;i<value.length;i++) {
+      var c=value.charAt(i);
+      if(c === "\\") {
+        if(++i >= value.length) throw new Error("تعذر قراءة بيانات CHAP من الراوتر. حدّث الصفحة وحاول مجدداً.");
+        c=value.charAt(i);
+        if(/[0-7]/.test(c)) {
+          var octal=c;
+          while(octal.length<3 && /[0-7]/.test(value.charAt(i+1)) && i+1<value.length) octal+=value.charAt(++i);
+          var number=parseInt(octal,8);
+          if(number>255) throw new Error("بيانات CHAP من الراوتر غير صالحة.");
+          c=String.fromCharCode(number);
+        } else if(c === "x" || c === "u") {
+          var size=c === "x" ? 2 : 4, digits=value.slice(i+1,i+1+size);
+          if(digits.length!==size || !/^[\da-f]+$/i.test(digits) || parseInt(digits,16)>255) throw new Error("بيانات CHAP من الراوتر غير صالحة.");
+          c=String.fromCharCode(parseInt(digits,16)); i+=size;
+        } else if(Object.prototype.hasOwnProperty.call(controls,c)) c=controls[c];
+        else if(c === "\n") continue;
+        else if(c === "\r") { if(value.charAt(i+1) === "\n") i++; continue; }
+      }
+      if(c.charCodeAt(0)>255) throw new Error("بيانات CHAP من الراوتر غير صالحة.");
+      result+=c;
+    }
+    return result;
+  }
   function renderConfig() {
     document.title = (config.siteName || "شبكتي") + " | 2027";
     document.querySelectorAll("[data-site-name]").forEach(function (el) { el.textContent = config.siteName || "شبكتي"; });
@@ -117,7 +144,7 @@
   function notice(message) { text("portal-notice",message); visible("portal-notice",!!message); }
   function error(message) { text("login-error",message); visible("login-error",!!message); if(message && $("login-error")) $("login-error").focus(); }
   function busy(value) {
-    state.busy=value; if ($("login-submit")) { $("login-submit").disabled=value; $("login-submit").setAttribute("aria-busy",String(value)); var label=$("login-submit").querySelector("span") || $("login-submit"); label.textContent=value ? "جارٍ الاتصال…" : "دخول الإنترنت"; }
+    state.busy=value; if ($("login-submit")) { $("login-submit").disabled=value; $("login-submit").setAttribute("aria-busy",String(value)); var label=$("login-submit").querySelector("span") || $("login-submit"); label.textContent=value ? "جارٍ الاتصال…" : (preview ? "عرض جلسة تجريبية" : "دخول الإنترنت"); }
     if ($("login-form")) $("login-form").setAttribute("aria-busy",String(value));
   }
   function friendlyError(value) {
@@ -131,7 +158,12 @@
     var data={};
     Object.keys(el.dataset).forEach(function (key) { data[key]=decode(el.dataset[key]); });
     var chapId=doc.getElementById("router-chap-id"), challenge=doc.getElementById("router-chap-challenge");
-    if(chapId && challenge) { state.chapId=chapBytes(chapId.textContent.trim()); state.challenge=chapBytes(challenge.textContent.trim()); }
+    if(chapId || challenge) {
+      if(!chapId || !challenge) throw new Error("بيانات مصادقة الراوتر غير مكتملة. حدّث الصفحة.");
+      var nextId=chapBytes(chapId.textContent), nextChallenge=chapBytes(challenge.textContent);
+      if(nextId.length!==1 || !nextChallenge.length) throw new Error("بيانات مصادقة الراوتر غير صالحة. حدّث الصفحة.");
+      state.chapId=nextId; state.challenge=nextChallenge;
+    }
     else if(data.action === "onLoginStart" || data.action === "onLoginError") { state.chapId=""; state.challenge=""; }
     [ ["loginUrl","/login"], ["statusUrl","/status"], ["logoutUrl","/logout"] ].forEach(function (entry) {
       if(data[entry[0]]) state[entry[0]]=endpoint(data[entry[0]],entry[1]);
@@ -172,7 +204,7 @@
   }
   function showLogin() {
     state.loggedIn=false; ready=false; state.chapId=""; state.challenge=""; stopPolling(); stopCamera(); visible("status-panel",false); visible("login-panel",true);
-    text("connection-label",preview ? "معاينة التصميم" : "بوابة الشبكة");
+    text("connection-label",preview ? "معاينة تجريبية" : (localFile ? "عرض محلي" : "بوابة الشبكة"));
   }
   function showStatus(data) {
     state.loggedIn=true; stopCamera(); visible("login-panel",false); visible("status-panel",true); error("");
@@ -203,6 +235,7 @@
   }
   async function bootstrap() {
     if(preview) { notice("معاينة نسخة 2027: تسجيل الدخول والرصيد بيانات تجريبية فقط، ولا ينشئان اتصالاً بالإنترنت."); return true; }
+    if(localFile) { notice("أنت تفتح ملفاً محلياً للعرض. تسجيل الدخول الحقيقي يتم من صفحة الشبكة على الميكروتك؛ هذا الملف لا يختبر صحة الكرت."); return false; }
     try {
       var data=await request(state.loginUrl);
       if(data.loggedIn === "yes") { state.username=data.username || ""; showStatus(data); await refreshStatus(); }
@@ -218,6 +251,7 @@
   var ready;
   async function login(event) {
     event.preventDefault(); if(state.busy) return;
+    if(localFile && !preview) { error("تسجيل الدخول غير متاح من ملف الكمبيوتر. افتح صفحة الهوتسبوت من الشبكة، أو افتح preview.html للمعاينة التجريبية فقط."); return; }
     var username=normalizeCard($("username").value), password=$("password") ? $("password").value : "";
     $("username").value=username;
     if(!username) { error("أدخل رقم الكرت أولاً."); $("username").focus(); return; }
@@ -230,12 +264,16 @@
         showStatus({username:username,ip:"192.0.2.27",uptime:"24m",remainingTime:"2h30m",bytesOut:"134217728",bytesIn:"12582912",remainingData:"939524096",domain:state.selectedSpeed});
         return;
       }
-      if(!await ready) { if(!await bootstrap()) return; }
+      await ready;
       if(state.loggedIn) return;
+      // Always obtain a current challenge; never retry credential POSTs automatically.
+      if(!await bootstrap()) return;
+      if(state.loggedIn) return;
+      error("");
       var encodedPassword=state.chapId ? window.hotspotMD5(state.chapId + password + state.challenge) : password;
       var data=await request(state.loginUrl,{username:username,password:encodedPassword,domain:$("login-domain").value,dst:state.dst || "",popup:"true"});
       if(data.action === "onLoginError") { error(friendlyError(data.error)); return; }
-      if(data.loggedIn !== "yes" && data.action !== "onLoggedIn") throw new Error("لم يؤكد الراوتر نجاح الدخول. حاول مرة أخرى.");
+      if(data.loggedIn !== "yes") throw new Error("لم يؤكد الراوتر نجاح الدخول. حاول مرة أخرى.");
       state.username=username; saveCard(username); state.loggedIn=true;
       showStatus({username:username,domain:$("login-domain").value});
       await refreshStatus();
@@ -275,9 +313,11 @@
     if(typeof username!=="string" || !username || username.length>128 || typeof password!=="string" || password.length>128) throw new Error("بيانات الكرت داخل الرمز غير صالحة.");
     $("username").value=normalizeCard(username);
     if($("password")) $("password").value=password;
+    closePanels();
     if(password && $("password")){ visible("password-fields",true); revealSection("#password-fields"); if($("password-toggle")) $("password-toggle").setAttribute("aria-expanded","true"); }
     text("qr-message","تمت تعبئة بيانات الكرت. راجعها ثم اضغط اتصل الآن.");
     if($("qr-input")) $("qr-input").value="";
+    $("username").focus();
   }
   var camera=null, scanning=false, openingCamera=false, cameraGeneration=0, scanTimer=null, cameraTimeout=null;
   function stopCamera() {
@@ -312,6 +352,13 @@
     } catch (_) { if(generation === cameraGeneration) { stopCamera(); text("qr-message","تعذر فتح الكاميرا. تحقق من الإذن أو أدخل الكرت يدوياً."); } }
   }
   renderConfig(); renderCards(); showLogin();
+  if(preview || localFile) {
+    visible("connection-mode",true);
+    text("connection-mode-label",preview ? "معاينة تجريبية فقط — أي رقم يعرض بيانات وهمية ولا يفتح الإنترنت." : "عرض ملف محلي فقط — الدخول الحقيقي من صفحة الميكروتك على الشبكة.");
+    visible("local-preview-link",localFile && !preview);
+    visible("demo-status-note",preview);
+  }
+  busy(false);
   if(store.get("hala2027.theme") === "dark") document.documentElement.dataset.theme="dark";
   if($("theme-toggle")) $("theme-toggle").setAttribute("aria-pressed",String(document.documentElement.dataset.theme === "dark"));
   on("theme-toggle","click",function () { var dark=document.documentElement.dataset.theme!=="dark"; document.documentElement.dataset.theme=dark?"dark":"light";store.set("hala2027.theme",dark?"dark":"light");$("theme-toggle").setAttribute("aria-pressed",String(dark)); });
@@ -324,18 +371,46 @@
   on("logout-button","click",function () { logout(false); }); on("logout-forget-button","click",function () { logout(true); });
   on("qr-apply","click",function () { try {fillQR($("qr-input").value);} catch(err){text("qr-message",err.message);} });
   on("scan-card","click",scanCard);
+  var panelOpener=null;
+  function closePanels() {
+    document.querySelectorAll(".content-panel").forEach(function(panel) { panel.open=false; });
+    document.body.classList.remove("panel-view");
+    stopCamera();
+  }
+  function backToPortal() {
+    closePanels(); location.hash="top";
+    if(panelOpener) panelOpener.focus();
+  }
+  document.querySelectorAll(".content-panel").forEach(function(panel) {
+    var back=document.createElement("button");
+    back.type="button"; back.className="panel-back secondary-button";
+    back.textContent="العودة إلى صفحة الشبكة";
+    back.addEventListener("click",backToPortal);
+    panel.querySelector(".panel-content").prepend(back);
+    panel.addEventListener("toggle",function () {
+      if(!document.querySelector(".content-panel[open]")) document.body.classList.remove("panel-view");
+    });
+  });
   function revealSection(hash) {
     if(!hash || hash.charAt(0) !== "#") return;
     var target=$(decode(hash.slice(1)));
+    if(!target) return;
+    var panel=target.closest(".content-panel");
+    if(panel) {
+      document.querySelectorAll(".content-panel").forEach(function(other) { if(other!==panel) other.open=false; });
+      document.body.classList.add("panel-view");
+    } else closePanels();
     for(var current=target; current; current=current.parentElement) {
       if(current.tagName === "DETAILS") current.open=true;
     }
+    if(panel) panel.querySelector("summary").focus();
   }
   document.addEventListener("click",function (event) {
     var link=event.target.closest ? event.target.closest('a[href^="#"]') : null;
-    if(link) revealSection(link.getAttribute("href"));
+    if(link) { panelOpener=link; revealSection(link.getAttribute("href")); }
   });
-  window.addEventListener("hashchange",function () { revealSection(location.hash); });
+  window.addEventListener("hashchange",function () { if(location.hash) revealSection(location.hash); else closePanels(); });
+  document.addEventListener("keydown",function (event) { if(event.key==="Escape" && document.body.classList.contains("panel-view")) backToPortal(); });
   revealSection(location.hash);
   document.addEventListener("visibilitychange",function () { if(document.hidden){stopPolling();stopCamera();}else if(state.loggedIn) refreshStatus(); });
   window.addEventListener("pagehide",function () {stopPolling();stopCamera();});

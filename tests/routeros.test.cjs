@@ -63,7 +63,7 @@ test('RouterOS sources have balanced strings and command/block delimiters', () =
 
 test('the router rate whitelist exactly matches the five real portal configuration values', () => {
   const window = {};
-  vm.runInNewContext(fs.readFileSync(path.join(root, 'hotspot/assets/js/network-config-2027.js'), 'utf8'), { window });
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'hot/assets/js/network-config-2027.js'), 'utf8'), { window });
   const array = /:local allowedRates \{([^}]+)\}/.exec(login);
   assert.ok(array);
   const rates = [...array[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
