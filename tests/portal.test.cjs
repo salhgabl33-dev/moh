@@ -36,6 +36,13 @@ function deferred() {
 function harness(options = {}) {
   const { window } = parseHTML(source('index.html'));
   const document = window.document;
+  const createdFrames = [];
+  const createElement = document.createElement.bind(document);
+  document.createElement = function (name, ...args) {
+    const element = createElement(name, ...args);
+    if (String(name).toLowerCase() === 'iframe') createdFrames.push(element);
+    return element;
+  };
   const values = new Map(Object.entries(options.storage || {}));
   const storage = {
     getItem: (key) => values.has(key) ? values.get(key) : null,
@@ -75,7 +82,7 @@ function harness(options = {}) {
   const $ = (id) => document.getElementById(id);
   function event(id, type) { $(id).dispatchEvent(new window.Event(type, { bubbles: true, cancelable: true })); }
   return {
-    $, window, document, requests, values, timers,
+    $, window, document, requests, values, timers, createdFrames,
     setResponder(next) { responder = next; },
     async settle() { await tick(); },
     async submit(username = 'card-2027', password = '') {
@@ -108,7 +115,7 @@ test('a confirmed cookie session remains visible when its first status refresh f
   await app.settle();
   assert.equal(app.$('status-panel').hidden, false);
   assert.equal(app.$('login-panel').hidden, true);
-  assert.match(app.$('status-message').textContent, /503/);
+  assert.match(app.$('status-message').textContent, /تعذر تحديث الرصيد/);
 });
 
 test('a RouterOS logged-in="no" response keeps the login form visible', async () => {
@@ -290,7 +297,7 @@ test('unexpected or unsuccessful HTTP responses do not authenticate the client',
   assert.equal(app.$('status-panel').hidden, true);
   app.setResponder((request) => request.method === 'POST' ? { ok: true, status: 200, text: async () => '<html><body>Wrong router page</body></html>' } : reply());
   await app.submit();
-  assert.match(app.$('login-error').textContent, /استجابة الراوتر/);
+  assert.match(app.$('login-error').textContent, /تعذر الاتصال الآن/);
   assert.equal(app.$('status-panel').hidden, true);
 });
 
@@ -620,7 +627,7 @@ test('a logout response without confirmed disconnection keeps the session and sa
   assert.deepEqual(JSON.parse(app.values.get('hala2027.cards')), ['card-2027']);
   assert.equal(app.$('status-panel').hidden, false);
   assert.equal(app.$('login-panel').hidden, true);
-  assert.match(app.$('status-message').textContent, /لم يؤكد الراوتر قطع الاتصال/);
+  assert.match(app.$('status-message').textContent, /لم يكتمل تسجيل الخروج/);
   assert.doesNotMatch(app.$('portal-notice').textContent, /قطع الاتصال بنجاح/);
 });
 
@@ -634,7 +641,7 @@ test('logout-and-forget erases saved cards only after the router confirms discon
   assert.equal(app.values.has('hala2027.cards'), true);
   assert.equal(app.$('status-panel').hidden, false);
   assert.equal(app.$('login-panel').hidden, true);
-  assert.match(app.$('status-message').textContent, /لم يؤكد الراوتر قطع الاتصال/);
+  assert.match(app.$('status-message').textContent, /لم يكتمل تسجيل الخروج/);
   assert.doesNotMatch(app.$('portal-notice').textContent, /قطع الاتصال بنجاح/);
   allowLogout = true;
   await app.click('logout-forget-button');
@@ -671,4 +678,237 @@ test('a camera stream arriving after pagehide is stopped without opening video o
   assert.equal(app.$('qr-video').hidden, true);
   assert.equal(app.$('qr-video').srcObject, null);
   assert.equal(Array.from(app.timers.values()).some((timer) => timer.delay === 350 || timer.delay === 45000), false);
+});
+
+// A DOM harness observes iframe creation and lifecycle; it does not play media or
+// prove that the remote stream server can be reached by a real network client.
+function streamFrame(app) { return app.$('stream-screen').querySelector('iframe'); }
+function assertNoStream(app) {
+  assert.equal(streamFrame(app), null);
+  assert.equal(app.$('live-stream').hidden, true);
+}
+
+function pageEvent(app, type, values = {}) {
+  const event = new app.window.Event(type);
+  Object.assign(event, values);
+  app.window.dispatchEvent(event);
+}
+
+test('the live player is never created before authentication, after failed cards, or in local and preview modes', async () => {
+  for (const result of [
+    { action: 'onLoginError', loggedIn: 'no', error: 'invalid password' },
+    { action: 'onLoggedIn', loggedIn: 'no' }
+  ]) {
+    const app = harness({ respond: (request) => request.method === 'POST' ? reply(result) : reply() });
+    await app.settle();
+    assertNoStream(app);
+    await app.click('stream-reload');
+    await app.submit('invalid-card', 'invalid-password');
+    assertNoStream(app);
+    assert.equal(app.createdFrames.length, 0, 'Failed authentication must never briefly create a player');
+  }
+  for (const href of ['file:///downloaded/hot/index.html', 'file:///downloaded/hot/index.html?preview=1', 'http://h.net/index.html?preview=1']) {
+    const app = harness({ href });
+    await app.settle();
+    await app.submit('demo-or-local-card');
+    await app.click('stream-reload');
+    assertNoStream(app);
+    assert.equal(app.createdFrames.length, 0, href);
+    assert.equal(app.requests.length, 0, href);
+  }
+});
+
+test('confirmed card login immediately embeds the original player while the first balance request is still pending', async () => {
+  const authentication = deferred();
+  const balance = deferred();
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/status') return balance.promise;
+    if (request.method === 'POST') return authentication.promise;
+    return reply();
+  } });
+  await app.settle();
+  await app.submit('stream-card', 'stream-password');
+  assertNoStream(app);
+  authentication.resolve(reply({ action: 'onLoggedIn', loggedIn: 'yes' }));
+  await app.settle();
+  const frame = streamFrame(app);
+  assert.ok(frame, 'A successful login must not wait for the slower balance request to show the player');
+  assert.equal(frame.src, 'http://192.168.88.2:8888/live/stream/');
+  assert.equal(frame.getAttribute('referrerpolicy'), 'no-referrer');
+  assert.match(frame.title, /هلا سبورت/);
+  assert.match(frame.getAttribute('allow'), /autoplay/);
+  assert.match(frame.getAttribute('allow'), /fullscreen/);
+  assert.equal(frame.hasAttribute('allowfullscreen'), true);
+  assert.equal(app.$('live-stream').hidden, false);
+  assert.equal(app.$('status-panel').hidden, false);
+  assert.equal(app.createdFrames.length, 1);
+  assert.equal(new URL(frame.src).searchParams.has('username'), false);
+  assert.equal(new URL(frame.src).searchParams.has('password'), false);
+  balance.resolve(reply({ action: 'onStatusQuery', loggedIn: 'yes', remainingData: '4096' }));
+  await app.settle();
+  assert.equal(streamFrame(app), frame, 'The first balance response must not restart the stream');
+  assert.equal(app.$('status-remaining-data').textContent, '4.0 كيلوبايت');
+  assert.equal(app.$('status-message').textContent, '');
+});
+
+test('native cookie login starts one player and ordinary balance polling never reloads it', async () => {
+  const app = harness({ respond: (request) => request.url.pathname === '/status'
+    ? successRoute(request) : reply({ action: 'onLoggedIn', loggedIn: 'yes', username: 'cookie-card' }) });
+  await app.settle();
+  const frame = streamFrame(app);
+  assert.ok(frame);
+  await app.click('refresh-status');
+  app.fireTimer(15000);
+  await app.settle();
+  assert.equal(streamFrame(app), frame);
+  assert.equal(app.createdFrames.length, 1);
+  assert.equal(app.requests.filter((request) => request.method === 'POST').length, 0);
+});
+
+test('explicit logout stops the player before the router reply and no stale or successful response can restore it', async () => {
+  const logout = deferred();
+  const staleStatus = deferred();
+  let statusCount = 0;
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/logout') return logout.promise;
+    if (request.url.pathname === '/status' && ++statusCount === 2) return staleStatus.promise;
+    return successRoute(request);
+  } });
+  await app.settle();
+  await app.submit();
+  assert.ok(streamFrame(app));
+  await app.click('refresh-status');
+  await app.click('logout-button');
+  assertNoStream(app);
+  const before = app.requests.length;
+  await app.click('stream-reload');
+  await app.click('refresh-status');
+  assert.equal(app.requests.length, before, 'Logout must block new balance probes until it completes');
+  staleStatus.resolve(reply({ action: 'onStatusQuery', loggedIn: 'yes' }));
+  await app.settle();
+  assertNoStream(app);
+  logout.resolve(reply({ action: 'onLoggedOut', loggedIn: 'no' }));
+  await app.settle();
+  assertNoStream(app);
+  assert.equal(app.$('login-panel').hidden, false);
+  assert.equal(app.createdFrames.length, 1);
+});
+
+test('failed logout retains the active session and restores its player without replaying credentials', async () => {
+  const logout = deferred();
+  const app = harness({ respond: (request) => request.url.pathname === '/logout' ? logout.promise : successRoute(request) });
+  await app.settle();
+  await app.submit();
+  const first = streamFrame(app);
+  await app.click('logout-button');
+  assertNoStream(app);
+  logout.resolve(reply({ action: 'onLoggedOut', loggedIn: 'yes' }));
+  await app.settle();
+  assert.ok(streamFrame(app));
+  assert.notEqual(streamFrame(app), first);
+  assert.equal(app.$('status-panel').hidden, false);
+  assert.equal(app.requests.filter((request) => request.method === 'POST' && request.url.pathname === '/login').length, 1);
+});
+
+test('expired sessions remove the player and return to the login form', async () => {
+  const app = harness({ respond: successRoute });
+  await app.settle();
+  await app.submit();
+  assert.ok(streamFrame(app));
+  app.setResponder(() => reply({ action: 'onStatusQuery', loggedIn: 'no' }));
+  await app.click('refresh-status');
+  assertNoStream(app);
+  assert.equal(app.$('login-panel').hidden, false);
+  await app.click('stream-reload');
+  assertNoStream(app);
+  assert.equal(app.createdFrames.length, 1);
+});
+
+test('returning from pagehide requires a new confirmed status before recreating the player', async () => {
+  const hiddenBalance = deferred();
+  const returnBalance = deferred();
+  let statusCount = 0;
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/status') {
+      statusCount++;
+      if (statusCount === 2) return hiddenBalance.promise;
+      if (statusCount === 3) return returnBalance.promise;
+    }
+    return successRoute(request);
+  } });
+  await app.settle();
+  await app.submit();
+  await app.click('refresh-status');
+  pageEvent(app, 'pagehide');
+  assertNoStream(app);
+  hiddenBalance.resolve(reply({ action: 'onStatusQuery', loggedIn: 'yes' }));
+  await app.settle();
+  assertNoStream(app);
+  await app.click('stream-reload');
+  assertNoStream(app);
+  pageEvent(app, 'pageshow', { persisted: true });
+  await app.settle();
+  assert.equal(statusCount, 3);
+  assertNoStream(app);
+  returnBalance.resolve(reply({ action: 'onStatusQuery', loggedIn: 'yes' }));
+  await app.settle();
+  assert.ok(streamFrame(app));
+  assert.equal(app.createdFrames.length, 2);
+});
+
+test('a status response started before pagehide cannot serve as revalidation after a quick pageshow', async () => {
+  const staleBalance = deferred();
+  const revalidation = deferred();
+  let statusCount = 0;
+  const app = harness({ respond: (request) => {
+    if (request.url.pathname === '/status') {
+      statusCount++;
+      if (statusCount === 2) return staleBalance.promise;
+      if (statusCount === 3) return revalidation.promise;
+    }
+    return successRoute(request);
+  } });
+  await app.settle();
+  await app.submit();
+  await app.click('refresh-status');
+  pageEvent(app, 'pagehide');
+  pageEvent(app, 'pageshow', { persisted: true });
+  await app.settle();
+  staleBalance.resolve(reply({ action: 'onStatusQuery', loggedIn: 'yes' }));
+  await app.settle();
+  assertNoStream(app);
+  assert.equal(statusCount, 3, 'Returning must request fresh status even when a pre-hide poll is still pending');
+  revalidation.resolve(reply({ action: 'onStatusQuery', loggedIn: 'yes' }));
+  await app.settle();
+  assert.ok(streamFrame(app));
+});
+
+test('invalid player configuration never embeds an unsafe or credential-bearing URL', async () => {
+  for (const moba of ['', 'javascript:alert(1)', 'data:text/html,test', 'http://user:secret@192.168.88.2/stream']) {
+    const app = harness({ config: { moba }, respond: successRoute });
+    await app.settle();
+    await app.submit();
+    await app.click('stream-reload');
+    assert.equal(app.$('status-panel').hidden, false);
+    assertNoStream(app);
+    assert.equal(app.createdFrames.length, 0, moba);
+  }
+});
+
+test('manual player reload replaces only the frame and does not submit credentials or reset the balance', async () => {
+  const app = harness({ respond: successRoute });
+  await app.settle();
+  await app.click('stream-reload');
+  assertNoStream(app);
+  await app.submit();
+  const first = streamFrame(app);
+  const balance = app.$('status-remaining-data').textContent;
+  const requests = app.requests.length;
+  await app.click('stream-reload');
+  assert.ok(streamFrame(app));
+  assert.notEqual(streamFrame(app), first);
+  assert.equal(app.$('stream-screen').querySelectorAll('iframe').length, 1);
+  assert.equal(app.createdFrames.length, 2);
+  assert.equal(app.requests.length, requests);
+  assert.equal(app.$('status-remaining-data').textContent, balance);
 });

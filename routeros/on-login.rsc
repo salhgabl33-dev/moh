@@ -1,4 +1,4 @@
-# HN27_ROAMING_VERSION=2027.3
+# HN27_ROAMING_VERSION=2027.5
 # One common On Login for hashedSpeed, default and UM10USER.
 # Keeps normal roaming free from admin-reset / automatic session eviction.
 :do {
@@ -7,12 +7,15 @@
     :local clientMAC [:tostr $"mac-address"];
     :local defaultRate "2M/4M";
     :local allowedRates {"1M/3M";"2M/4M";"2M/6M";"5M/10M";"10M/20M"};
+    # Exact rates from the uploaded older hot page, retained for existing cookies.
+    :local legacyRates {"1M/2M";"4M/8M";"8M/16M"};
     :local blockList "*yes**";
     :local preferenceList "HN27-PREFS";
     :local preferenceLifetime 30d;
     :local maxSavedChoices 10000;
     :local moveToTop false;
     :local adoptLegacyQueues true;
+    :local adoptedLegacyQueue false;
     :local migrateLegacyUpdateEntries false;
     :local queueKind "default-small/default-small";
 
@@ -43,6 +46,9 @@
         :foreach candidate in=$allowedRates do={
             :if ($requestedRate = $candidate) do={ :set rate $candidate; :set validChoice true; };
         };
+        :foreach candidate in=$legacyRates do={
+            :if ($requestedRate = $candidate) do={ :set rate $candidate; :set validChoice true; };
+        };
         :if (($validChoice = true) && (($requestedFlag = "*yes**") || ($requestedFlag = "*no**"))) do={ :set updateFlag $requestedFlag; };
     };
     :if ($validChoice = false) do={
@@ -55,6 +61,11 @@
                     :local rememberedRate [:pick $choice 0 $cut];
                     :local rememberedFlag [:pick $choice ($cut + 1) [:len $choice]];
                     :foreach candidate in=$allowedRates do={
+                        :if (($rememberedRate = $candidate) && (($rememberedFlag = "*yes**") || ($rememberedFlag = "*no**"))) do={
+                            :set rate $candidate; :set updateFlag $rememberedFlag; :set validChoice true;
+                        };
+                    };
+                    :foreach candidate in=$legacyRates do={
                         :if (($rememberedRate = $candidate) && (($rememberedFlag = "*yes**") || ($rememberedFlag = "*no**"))) do={
                             :set rate $candidate; :set updateFlag $rememberedFlag; :set validChoice true;
                         };
@@ -87,6 +98,7 @@
             :error "HN27: protected legacy queue";
         };
         /queue simple set $legacyID name=$queueName comment=$ownerMarker;
+        :set adoptedLegacyQueue true;
         :set ownedQueues [/queue simple find where name=$queueName and comment=$ownerMarker];
     };
     :if ([:len $ownedQueues] = 0) do={
@@ -103,7 +115,7 @@
     :local retained false;
     :foreach entryID in=[/ip firewall address-list find where list=$blockList and address=$clientIP] do={
         :local entryComment [/ip firewall address-list get $entryID comment];
-        :if ((($entryComment = "HALA-HS-UPDATES") || (($migrateLegacyUpdateEntries = true) && ($entryComment = ""))) && ([/ip firewall address-list get $entryID dynamic] = false)) do={
+        :if ((($entryComment = "HALA-HS-UPDATES") || ((($migrateLegacyUpdateEntries = true) || ($adoptedLegacyQueue = true)) && ($entryComment = ""))) && ([/ip firewall address-list get $entryID dynamic] = false)) do={
             /ip firewall address-list set $entryID comment=$ownerMarker;
             :set entryComment $ownerMarker;
         };

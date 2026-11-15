@@ -70,6 +70,11 @@ test('the router rate whitelist exactly matches the five real portal configurati
   assert.deepEqual(rates, ['1M/3M', '2M/4M', '2M/6M', '5M/10M', '10M/20M']);
   assert.deepEqual(rates, Array.from(window.siteConfig.speedOptions, (speed) => speed.value));
   assert.equal(rates.includes('0/0'), false);
+  const legacyArray = /:local legacyRates \{([^}]+)\}/.exec(login);
+  assert.ok(legacyArray, 'the current upload uses older cookie speed values');
+  const legacyRates = [...legacyArray[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(legacyRates, ['1M/2M', '4M/8M', '8M/16M']);
+  assert.equal((login.match(/:foreach candidate in=\$legacyRates/g) || []).length, 2);
   assert.match(login, /:local defaultRate "2M\/4M"/);
   assert.equal(window.siteConfig.speedOptions.find((speed) => speed.default).value, '2M/4M');
 });
@@ -84,7 +89,7 @@ test('login requires event identity and checks the unique active client before a
 });
 
 test('hashedSpeed, default and UM10USER all use the same roaming-safe login body', () => {
-  assert.match(login, /^# HN27_ROAMING_VERSION=2027\.3$/m);
+  assert.match(login, /^# HN27_ROAMING_VERSION=2027\.5$/m);
   for (const code of [hashedLogin, defaultLogin, multiLogin]) {
     assert.equal(code.replace(/^# For[^\n]*\n/, ''), login);
   }
@@ -166,6 +171,9 @@ test('legacy queue migration requires an exact IP, recognized ownership and a si
   assert.match(login, /queue type find where name="SPEED"/);
   assert.match(login, /:set queueKind "SPEED\/SPEED"/);
   assert.match(login, /:local migrateLegacyUpdateEntries false/);
+  assert.match(login, /:local adoptedLegacyQueue false/);
+  assert.ok(login.indexOf(':set adoptedLegacyQueue true') > login.indexOf('HN27: protected legacy queue'));
+  assert.match(login, /\(\$adoptedLegacyQueue = true\)\) && \(\$entryComment = ""\)/);
   assert.match(login, /\$legacyComment != "Cards"/);
   assert.match(login, /\$legacyComment != "10-USERS"/);
   assert.match(login, /\$legacyComment != "HALA-HS-SPEED"/);
@@ -197,7 +205,12 @@ test('roaming configuration requires the existing RADIUS service and native cook
   assert.ok(source.indexOf('use-radius] != true') < source.indexOf('/ip hotspot user profile set'));
   assert.match(source, /cookie\(\[,;\]\|\$\)/);
   assert.match(source, /mac-cookie\(\[,;\]\|\$\)/);
-  assert.match(source, /\/ip hotspot profile set \$serverProfile http-cookie-lifetime=30d;/);
+  assert.match(source, /\/ip hotspot profile set \$serverProfile http-cookie-lifetime=30d html-directory=\$pageDirectory;/);
+  assert.match(source, /get \$serverProfile dns-name\]\] != "h\.net"/);
+  assert.match(source, /get \$serverProfile hotspot-address\]\] != "172\.26\.1\.1"/);
+  assert.match(source, /:set pageDirectory "flash\/hot"/);
+  assert.match(source, /:set directory "flash\/routeros\/"/);
+  assert.ok(source.indexOf('missing " . $pageFile') < source.indexOf('/ip hotspot user profile export'));
   assert.doesNotMatch(source, /login-by\s*=|use-radius\s*=/);
   assert.doesNotMatch(source, /\/ip hotspot profile set[^;\n]*hsprof2/);
 });
@@ -205,10 +218,10 @@ test('roaming configuration requires the existing RADIUS service and native cook
 test('profile migration validates versioned source files and backs up profiles before changes', () => {
   const source = executable(configure);
   assert.match(source, /:local directory "routeros\/"/);
-  assert.match(source, /:local versionMarker "HN27_ROAMING_VERSION=2027\.3"/);
+  assert.match(source, /:local versionMarker "HN27_ROAMING_VERSION=2027\.5"/);
   assert.match(source, /file find where name=\(\$directory \. "on-logout\.rsc"\)/);
   assert.match(source, /\[:find \$logoutCode \$versionMarker\] = nil/);
-  assert.match(logout, /HN27_ROAMING_VERSION=2027\.3/);
+  assert.match(logout, /HN27_ROAMING_VERSION=2027\.5/);
   assert.match(source, /file find where name=\(\$directory \. "on-login-" \. \$profileName \. "\.rsc"\)/);
   assert.match(source, /\[:find \$code \$versionMarker\] = nil/);
   assert.match(source, /profileName in=\{"hashedSpeed";"default";"UM10USER"\}/);

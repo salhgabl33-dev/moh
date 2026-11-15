@@ -17,7 +17,7 @@
   });
   var preview = new URLSearchParams(location.search).get("preview") === "1";
   var localFile = location.protocol === "file:";
-  var state = { loggedIn: false, busy: false, timer: null, polling: false, epoch: 0, selectedSpeed: "", username: "", chapId: "", challenge: "", loginUrl: "/login", statusUrl: "/status", logoutUrl: "/logout", dst: "" };
+  var state = { loggedIn: false, busy: false, loggingOut: false, suspended: false, resumePending: false, timer: null, polling: false, epoch: 0, selectedSpeed: "", username: "", chapId: "", challenge: "", loginUrl: "/login", statusUrl: "/status", logoutUrl: "/logout", dst: "" };
   var actions = ["onLoginStart", "onLoginError", "onLoggedIn", "onLoggedOut", "onStatusQuery"];
   var speeds = (config.speedOptions || []).filter(function (s) { return s.visible && /^\d+(?:\.\d+)?[kKmM]?\/\d+(?:\.\d+)?[kKmM]?$/.test(s.value); });
   var initialSpeed = speeds.find(function (s) { return s.default; }) || speeds[0];
@@ -47,23 +47,23 @@
     for(var i=0;i<value.length;i++) {
       var c=value.charAt(i);
       if(c === "\\") {
-        if(++i >= value.length) throw new Error("تعذر قراءة بيانات CHAP من الراوتر. حدّث الصفحة وحاول مجدداً.");
+        if(++i >= value.length) throw new Error("تعذر تسجيل الدخول. حدّث الصفحة وحاول مجدداً.");
         c=value.charAt(i);
         if(/[0-7]/.test(c)) {
           var octal=c;
           while(octal.length<3 && /[0-7]/.test(value.charAt(i+1)) && i+1<value.length) octal+=value.charAt(++i);
           var number=parseInt(octal,8);
-          if(number>255) throw new Error("بيانات CHAP من الراوتر غير صالحة.");
+          if(number>255) throw new Error("تعذر تسجيل الدخول. حدّث الصفحة وحاول مجدداً.");
           c=String.fromCharCode(number);
         } else if(c === "x" || c === "u") {
           var size=c === "x" ? 2 : 4, digits=value.slice(i+1,i+1+size);
-          if(digits.length!==size || !/^[\da-f]+$/i.test(digits) || parseInt(digits,16)>255) throw new Error("بيانات CHAP من الراوتر غير صالحة.");
+          if(digits.length!==size || !/^[\da-f]+$/i.test(digits) || parseInt(digits,16)>255) throw new Error("تعذر تسجيل الدخول. حدّث الصفحة وحاول مجدداً.");
           c=String.fromCharCode(parseInt(digits,16)); i+=size;
         } else if(Object.prototype.hasOwnProperty.call(controls,c)) c=controls[c];
         else if(c === "\n") continue;
         else if(c === "\r") { if(value.charAt(i+1) === "\n") i++; continue; }
       }
-      if(c.charCodeAt(0)>255) throw new Error("بيانات CHAP من الراوتر غير صالحة.");
+      if(c.charCodeAt(0)>255) throw new Error("تعذر تسجيل الدخول. حدّث الصفحة وحاول مجدداً.");
       result+=c;
     }
     return result;
@@ -154,14 +154,14 @@
   }
   function parseResponse(html) {
     var doc=new DOMParser().parseFromString(html,"text/html"), el=doc.getElementById("router-response");
-    if (!el || actions.indexOf(el.dataset.action) < 0) throw new Error("تعذر قراءة استجابة الراوتر. تأكد من رفع قوالب 2027 كاملة.");
+    if (!el || actions.indexOf(el.dataset.action) < 0) throw new Error("تعذر الاتصال الآن. أعد المحاولة بعد قليل.");
     var data={};
     Object.keys(el.dataset).forEach(function (key) { data[key]=decode(el.dataset[key]); });
     var chapId=doc.getElementById("router-chap-id"), challenge=doc.getElementById("router-chap-challenge");
     if(chapId || challenge) {
-      if(!chapId || !challenge) throw new Error("بيانات مصادقة الراوتر غير مكتملة. حدّث الصفحة.");
+      if(!chapId || !challenge) throw new Error("تعذر تسجيل الدخول. حدّث الصفحة وحاول مجدداً.");
       var nextId=chapBytes(chapId.textContent), nextChallenge=chapBytes(challenge.textContent);
-      if(nextId.length!==1 || !nextChallenge.length) throw new Error("بيانات مصادقة الراوتر غير صالحة. حدّث الصفحة.");
+      if(nextId.length!==1 || !nextChallenge.length) throw new Error("تعذر تسجيل الدخول. حدّث الصفحة وحاول مجدداً.");
       state.chapId=nextId; state.challenge=nextChallenge;
     }
     else if(data.action === "onLoginStart" || data.action === "onLoginError") { state.chapId=""; state.challenge=""; }
@@ -198,12 +198,32 @@
     return result.trim();
   }
   function stopPolling() { clearTimeout(state.timer); state.timer=null; }
+  function stopStream() {
+    var screen=$("stream-screen");
+    if(screen) screen.replaceChildren();
+    visible("live-stream",false);
+  }
+  function startStream(reload) {
+    var screen=$("stream-screen"), url=safeLink(config.moba);
+    if(!screen || !state.loggedIn || state.loggingOut || state.suspended || document.hidden || navigator.onLine===false || preview || localFile || !url) return;
+    if(reload) stopStream();
+    if(!screen.querySelector("iframe")) {
+      var frame=document.createElement("iframe");
+      frame.title="البث المباشر — هلا سبورت";
+      frame.setAttribute("allow","autoplay; fullscreen; picture-in-picture");
+      frame.setAttribute("allowfullscreen","");
+      frame.setAttribute("referrerpolicy","no-referrer");
+      frame.src=url;
+      screen.appendChild(frame);
+    }
+    visible("live-stream",true);
+  }
   function schedulePoll() {
     stopPolling();
     if(state.loggedIn && !document.hidden && !preview) state.timer=setTimeout(refreshStatus,Math.max(5,Math.min(300,Number(config.refreshSeconds)||15))*1000);
   }
   function showLogin() {
-    state.loggedIn=false; ready=false; state.chapId=""; state.challenge=""; stopPolling(); stopCamera(); visible("status-panel",false); visible("login-panel",true);
+    state.loggedIn=false; ready=false; state.chapId=""; state.challenge=""; stopPolling(); stopCamera(); stopStream(); visible("status-panel",false); visible("login-panel",true);
     text("connection-label",preview ? "معاينة تجريبية" : (localFile ? "عرض محلي" : "بوابة الشبكة"));
   }
   function showStatus(data) {
@@ -218,20 +238,21 @@
     text("status-remaining-data",data.remainingData === "" || data.remainingData === undefined ? "غير محدد" : bytes(data.remainingData));
     var speed=(data.domain||"").split("|")[0], item=speeds.find(function (s) { return s.value===speed; });
     text("status-speed",item ? item.name : (speed || "حسب الاشتراك"));
-    text("status-message",preview ? "هذه بيانات توضيحية؛ لم يتم إنشاء اتصال بالإنترنت." : "تم تحديث بيانات الجلسة.");
+    text("status-message",preview ? "هذه بيانات توضيحية؛ لم يتم إنشاء اتصال بالإنترنت." : "");
+    startStream(false);
     schedulePoll();
   }
   async function refreshStatus() {
-    if(!state.loggedIn || state.polling || preview) return;
-    state.polling=true;
+    if(!state.loggedIn || state.polling || state.loggingOut || state.suspended || document.hidden || preview) return;
+    state.resumePending=false; state.polling=true;
     var epoch=state.epoch;
     try {
       var data=await request(state.statusUrl);
       if(epoch !== state.epoch || !state.loggedIn) return;
       if(data.loggedIn === "yes") showStatus(data);
       else { showLogin(); notice("انتهت جلسة الاتصال. يمكنك تسجيل الدخول مجدداً."); }
-    } catch(err) { if(epoch === state.epoch && state.loggedIn) { text("status-message",err.message + " البيانات المعروضة من آخر تحديث ناجح."); schedulePoll(); } }
-    finally { state.polling=false; }
+    } catch(err) { if(epoch === state.epoch && state.loggedIn) { text("status-message","تعذر تحديث الرصيد. أعد المحاولة."); schedulePoll(); } }
+    finally { state.polling=false; if(state.resumePending && !state.suspended && !document.hidden) refreshStatus(); }
   }
   async function bootstrap() {
     if(preview) { notice("معاينة نسخة 2027: تسجيل الدخول والرصيد بيانات تجريبية فقط، ولا ينشئان اتصالاً بالإنترنت."); return true; }
@@ -273,16 +294,16 @@
       var encodedPassword=state.chapId ? window.hotspotMD5(state.chapId + password + state.challenge) : password;
       var data=await request(state.loginUrl,{username:username,password:encodedPassword,domain:$("login-domain").value,dst:state.dst || "",popup:"true"});
       if(data.action === "onLoginError") { error(friendlyError(data.error)); return; }
-      if(data.loggedIn !== "yes") throw new Error("لم يؤكد الراوتر نجاح الدخول. حاول مرة أخرى.");
+      if(data.loggedIn !== "yes") throw new Error("لم يكتمل تسجيل الدخول. حاول مرة أخرى.");
       state.username=username; saveCard(username); state.loggedIn=true;
       showStatus({username:username,domain:$("login-domain").value});
       await refreshStatus();
     } catch(err) { error(err.message); }
-    finally { if($("password")) $("password").value=""; busy(false); }
+    finally { if($("password")) $("password").value=""; busy(false); if(state.loggedIn) startStream(false); }
   }
   async function logout(forget) {
     if(state.busy) return;
-    state.busy=true; state.epoch++; stopPolling();
+    state.busy=true; state.loggingOut=true; state.epoch++; stopPolling(); stopStream();
     try {
       if(!preview) {
         var url=new URL(endpoint(state.logoutUrl,"/logout"));
@@ -290,7 +311,7 @@
         // The forget option only controls this page's locally saved card numbers.
         url.searchParams.set("erase-cookie","on");
         var data=await request(url.href,{});
-        if(data.action !== "onLoggedOut" || data.loggedIn !== "no") throw new Error("لم يؤكد الراوتر قطع الاتصال. حاول مرة أخرى.");
+        if(data.action !== "onLoggedOut" || data.loggedIn !== "no") throw new Error("لم يكتمل تسجيل الخروج. حاول مرة أخرى.");
       }
       if(forget){store.remove("hala2027.cards");renderCards();$("username").value="";}
       showLogin(); notice(preview ? "انتهت معاينة الجلسة التجريبية." : "تم قطع الاتصال بنجاح.");
@@ -298,7 +319,7 @@
       // Probing /login here could immediately restore a native cookie session.
       ready=false;
     } catch(err) { text("status-message",err.message); schedulePoll(); }
-    finally { state.busy=false; }
+    finally { state.busy=false; state.loggingOut=false; if(state.loggedIn) startStream(false); }
   }
   function fillQR(raw) {
     raw=String(raw || "").trim(); var username="", password="";
@@ -329,7 +350,7 @@
   async function scanCard() {
     if(scanning || openingCamera) { stopCamera(); return; }
     if(!window.isSecureContext || !navigator.mediaDevices || !window.BarcodeDetector) {
-      text("qr-message","المسح بالكاميرا غير متاح في هذا المتصفح أو عبر HTTP. الصق محتوى الرمز أو أدخل رقم الكرت يدوياً."); return;
+      text("qr-message","المسح بالكاميرا غير متاح. الصق محتوى الرمز أو أدخل رقم الكرت يدوياً."); return;
     }
     openingCamera=true;
     var generation=++cameraGeneration;
@@ -368,6 +389,7 @@
   on("password-toggle","click",function () { var show=$("password-fields").hidden;visible("password-fields",show);$("password-toggle").setAttribute("aria-expanded",String(show));if(show) $("password").focus();else $("password").value=""; });
   on("show-password","click",function () { var show=$("password").type==="password";$("password").type=show?"text":"password";$("show-password").setAttribute("aria-pressed",String(show));$("show-password").setAttribute("aria-label",show?"إخفاء كلمة المرور":"إظهار كلمة المرور");$("show-password").textContent=show?"إخفاء":"إظهار"; });
   on("login-form","submit",login); on("refresh-status","click",refreshStatus);
+  on("stream-reload","click",function () { startStream(true); });
   on("logout-button","click",function () { logout(false); }); on("logout-forget-button","click",function () { logout(true); });
   on("qr-apply","click",function () { try {fillQR($("qr-input").value);} catch(err){text("qr-message",err.message);} });
   on("scan-card","click",scanCard);
@@ -412,8 +434,10 @@
   window.addEventListener("hashchange",function () { if(location.hash) revealSection(location.hash); else closePanels(); });
   document.addEventListener("keydown",function (event) { if(event.key==="Escape" && document.body.classList.contains("panel-view")) backToPortal(); });
   revealSection(location.hash);
-  document.addEventListener("visibilitychange",function () { if(document.hidden){stopPolling();stopCamera();}else if(state.loggedIn) refreshStatus(); });
-  window.addEventListener("pagehide",function () {stopPolling();stopCamera();});
-  window.addEventListener("offline",function () { notice("فقد الجهاز اتصاله بالشبكة. تأكد من تشغيل الواي فاي."); });
+  document.addEventListener("visibilitychange",function () { if(document.hidden){state.epoch++;stopPolling();stopCamera();stopStream();}else if(state.loggedIn) {state.resumePending=true;refreshStatus();} });
+  window.addEventListener("pagehide",function () {state.suspended=true;state.epoch++;stopPolling();stopCamera();stopStream();});
+  window.addEventListener("pageshow",function (event) { state.suspended=false; if(event.persisted && state.loggedIn) {state.resumePending=true;refreshStatus();} });
+  window.addEventListener("offline",function () { stopStream(); notice("فقد الجهاز اتصاله بالشبكة. تأكد من تشغيل الواي فاي."); });
+  window.addEventListener("online",function () { if(state.loggedIn) refreshStatus(); });
   ready=bootstrap();
 })();
