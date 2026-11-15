@@ -312,7 +312,8 @@ test('status maps RouterOS bytes-in to upload and bytes-out to download, disting
   assert.equal(app.$('status-remaining-data').textContent, '0 بايت');
   assert.equal(app.$('status-remaining-time').textContent, 'غير محدد');
   assert.equal(app.$('status-username').textContent.includes('12345'), false);
-  assert.equal(app.$('status-ip').textContent, '10.0.0.27');
+  assert.equal(app.$('status-ip'), null);
+  assert.doesNotMatch(app.document.body.textContent, /10\.0\.0\.27/);
   remaining = '';
   await app.click('refresh-status');
   assert.equal(app.$('status-remaining-data').textContent, 'غير محدد');
@@ -525,13 +526,15 @@ test('blank and unsafe optional service URLs hide their links', async () => {
 test('preview mode clearly labels demonstration data and never contacts the router or saves cards', async () => {
   const app = harness({ href: 'http://hotspot.test/index.html?preview=1', respond: () => { throw new Error('Preview must not fetch'); } });
   await app.settle();
-  assert.match(app.$('portal-notice').textContent, /تجريبية/);
+  assert.equal(app.$('portal-notice').hidden, true);
   assert.equal(app.$('connection-mode').hidden, false);
   assert.match(app.$('connection-mode-label').textContent, /تجريبية|وهمية/);
   app.$('save-card').checked = true;
   await app.submit('demo-card', 'demo-secret');
   assert.match(app.$('connection-label').textContent, /معاينة/);
-  assert.match(app.$('status-message').textContent, /لم يتم إنشاء اتصال/);
+  assert.equal(app.$('status-message').textContent, '');
+  assert.equal(app.$('connection-mode').hidden, true);
+  assert.match(app.$('demo-status-note').textContent, /لم يُنشأ اتصال/);
   assert.equal(app.$('demo-status-note').hidden, false);
   assert.match(app.$('demo-status-note').textContent, /تجريبية/);
   assert.equal(app.requests.length, 0);
@@ -561,7 +564,7 @@ test('opening index directly as a local file never treats a card as authenticate
 test('only an explicit local preview can show a clearly labeled demonstration after one nonempty card submission', async () => {
   const app = harness({ href: 'file:///downloaded/hot/index.html?preview=1', respond: () => { throw new Error('Explicit preview must not fetch'); } });
   await app.settle();
-  assert.match(app.$('portal-notice').textContent, /معاينة|تجريبية/);
+  assert.equal(app.$('portal-notice').hidden, true);
   assert.equal(app.$('connection-mode').hidden, false);
   assert.equal(app.$('local-preview-link').hidden, true);
   assert.match(app.$('login-submit').textContent, /تجريبية/);
@@ -569,7 +572,9 @@ test('only an explicit local preview can show a clearly labeled demonstration af
   assert.equal(app.requests.length, 0);
   assert.equal(app.$('status-panel').hidden, false);
   assert.match(app.$('connection-label').textContent, /معاينة/);
-  assert.match(app.$('status-message').textContent, /لم يتم إنشاء اتصال/);
+  assert.equal(app.$('status-message').textContent, '');
+  assert.equal(app.$('connection-mode').hidden, true);
+  assert.match(app.$('demo-status-note').textContent, /لم يُنشأ اتصال/);
   assert.equal(app.$('demo-status-note').hidden, false);
   assert.equal(app.values.has('hala2027.cards'), false);
 });
@@ -712,7 +717,19 @@ test('the live player is never created before authentication, after failed cards
     await app.settle();
     await app.submit('demo-or-local-card');
     await app.click('stream-reload');
-    assertNoStream(app);
+    assert.equal(streamFrame(app), null);
+    if(href.includes('preview=1')) {
+      assert.equal(app.$('live-stream').hidden, false);
+      assert.ok(app.$('stream-screen').querySelector('.stream-preview'));
+      assert.equal(app.$('stream-badge-label').textContent, 'معاينة');
+      assert.equal(app.$('stream-reload').hidden, true);
+      pageEvent(app, 'pagehide');
+      assertNoStream(app);
+      pageEvent(app, 'pageshow', { persisted: true });
+      assert.equal(app.$('live-stream').hidden, false);
+      assert.ok(app.$('stream-screen').querySelector('.stream-preview'));
+      assert.equal(streamFrame(app), null);
+    } else assertNoStream(app);
     assert.equal(app.createdFrames.length, 0, href);
     assert.equal(app.requests.length, 0, href);
   }
@@ -911,4 +928,40 @@ test('manual player reload replaces only the frame and does not submit credentia
   assert.equal(app.createdFrames.length, 2);
   assert.equal(app.requests.length, requests);
   assert.equal(app.$('status-remaining-data').textContent, balance);
+});
+
+
+test('customer views do not display gateway or device addresses, including unexpected router messages', async () => {
+  const app = harness({ respond: () => reply({ action: 'onLoginError', error: 'backend failure at 172.26.1.1 on h.net' }) });
+  await app.settle();
+  assert.equal(app.$('status-ip'), null);
+  assert.doesNotMatch(app.document.body.textContent, /h\.net|172\.26\.1\.1|عنوان الجهاز|عنوان البوابة/);
+  assert.match(app.$('login-error').textContent, /تواصل مع خدمة العملاء/);
+  app.setResponder(request => request.url.pathname === '/status'
+    ? reply({ action: 'onStatusQuery', loggedIn: 'yes', ip: '172.28.10.24', domain: '172.26.1.1|*no**' })
+    : successRoute(request));
+  await app.submit('address-private-card');
+  assert.equal(app.$('status-panel').hidden, false);
+  assert.equal(app.$('status-speed').textContent, 'حسب الاشتراك');
+  assert.doesNotMatch(app.document.body.textContent, /172\.28\.10\.24|172\.26\.1\.1|h\.net/);
+});
+
+test('the stream service stays inside the portal and cannot open the player before login', async () => {
+  const app = harness({ respond: successRoute });
+  await app.settle();
+  assert.equal(app.$('stream-link').getAttribute('href'), '#live-stream');
+  app.$('services').open = true;
+  app.document.body.classList.add('panel-view');
+  await app.click('stream-link');
+  assert.equal(app.$('login-panel').hidden, false);
+  assert.equal(app.document.body.classList.contains('panel-view'), false);
+  assert.equal(app.createdFrames.length, 0);
+  await app.submit('stream-card');
+  const frame = streamFrame(app);
+  app.$('services').open = true;
+  app.document.body.classList.add('panel-view');
+  await app.click('stream-link');
+  assert.equal(app.document.body.classList.contains('panel-view'), false);
+  assert.equal(streamFrame(app), frame);
+  assert.equal(app.createdFrames.length, 1);
 });

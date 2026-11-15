@@ -105,7 +105,9 @@
       });
       if ($("speed-options")) $("speed-options").appendChild(button);
     });
-    [ ["stream-link", config.moba], ["lounge-link", config.estr] ].forEach(function (entry) {
+    var streamLink=$("stream-link");
+    if(streamLink) { streamLink.href="#live-stream"; streamLink.hidden=!safeLink(config.moba); }
+    [ ["lounge-link", config.estr] ].forEach(function (entry) {
       var link=$(entry[0]), url=safeLink(entry[1]);
       if (link) { if (url) link.href=url; else link.hidden=true; }
     });
@@ -150,7 +152,7 @@
   function friendlyError(value) {
     var errors=[[/invalid password/i,"كلمة المرور غير صحيحة. راجع بيانات الكرت."], [/invalid username|not found|invalid user/i,"رقم الكرت أو كلمة المرور غير صحيحة."], [/session limit|no more sessions|already authoriz/i,"الكرت مستخدم حالياً. اقطع الاتصال من الجهاز الآخر أولاً."], [/uptime limit|no more online time/i,"انتهى الوقت المتاح لهذا الكرت."], [/traffic limit|transfer limit/i,"انتهى رصيد البيانات لهذا الكرت."], [/no valid profile/i,"انتهت صلاحية الكرت. تواصل مع نقطة البيع."], [/not responding/i,"خادم الدخول لا يستجيب الآن. حاول بعد قليل."], [/calling.station/i,"هذا الكرت مرتبط بجهاز آخر."]];
     var match=errors.find(function (entry) { return entry[0].test(value); });
-    return match ? match[1] : "تعذر تسجيل الدخول. " + (value || "راجع بيانات الكرت وحاول مرة أخرى.");
+    return match ? match[1] : "تعذر تسجيل الدخول. راجع بيانات الكرت أو تواصل مع خدمة العملاء.";
   }
   function parseResponse(html) {
     var doc=new DOMParser().parseFromString(html,"text/html"), el=doc.getElementById("router-response");
@@ -205,7 +207,19 @@
   }
   function startStream(reload) {
     var screen=$("stream-screen"), url=safeLink(config.moba);
-    if(!screen || !state.loggedIn || state.loggingOut || state.suspended || document.hidden || navigator.onLine===false || preview || localFile || !url) return;
+    if(!screen || !state.loggedIn || state.loggingOut || state.suspended || document.hidden) return;
+    if(preview) {
+      if(!screen.querySelector(".stream-preview")) {
+        var placeholder=node("div","stream-preview");
+        placeholder.innerHTML='<svg aria-hidden="true"><use href="#i-play"/></svg>';
+        placeholder.appendChild(node("span","","معاينة شاشة البث"));
+        screen.replaceChildren(placeholder);
+      }
+      text("stream-badge-label","معاينة");
+      visible("stream-reload",false); visible("live-stream",true);
+      return;
+    }
+    if(navigator.onLine===false || localFile || !url) return;
     if(reload) stopStream();
     if(!screen.querySelector("iframe")) {
       var frame=document.createElement("iframe");
@@ -216,7 +230,7 @@
       frame.src=url;
       screen.appendChild(frame);
     }
-    visible("live-stream",true);
+    text("stream-badge-label","مباشر"); visible("stream-reload",true); visible("live-stream",true);
   }
   function schedulePoll() {
     stopPolling();
@@ -224,21 +238,23 @@
   }
   function showLogin() {
     state.loggedIn=false; ready=false; state.chapId=""; state.challenge=""; stopPolling(); stopCamera(); stopStream(); visible("status-panel",false); visible("login-panel",true);
+    visible("connection-mode",preview || localFile);
     text("connection-label",preview ? "معاينة تجريبية" : (localFile ? "عرض محلي" : "بوابة الشبكة"));
   }
   function showStatus(data) {
     state.loggedIn=true; stopCamera(); visible("login-panel",false); visible("status-panel",true); error("");
-    if(!preview) notice("");
+    notice(""); visible("connection-mode",false);
     if(data.username) state.username=data.username;
     text("connection-label",preview ? "معاينة · بيانات تجريبية" : "جلسة متصلة");
     text("status-username",state.username.length>4 ? "•••• " + state.username.slice(-4) : "كرت متصل");
-    text("status-ip",data.ip || "غير متاح"); text("status-uptime",time(data.uptime));
+    text("status-uptime",time(data.uptime));
     text("status-remaining-time",time(data.remainingTime));
     text("status-download",bytes(data.bytesOut)); text("status-upload",bytes(data.bytesIn));
     text("status-remaining-data",data.remainingData === "" || data.remainingData === undefined ? "غير محدد" : bytes(data.remainingData));
     var speed=(data.domain||"").split("|")[0], item=speeds.find(function (s) { return s.value===speed; });
-    text("status-speed",item ? item.name : (speed || "حسب الاشتراك"));
-    text("status-message",preview ? "هذه بيانات توضيحية؛ لم يتم إنشاء اتصال بالإنترنت." : "");
+    var legacyNames={"1M/2M":"اقتصادية","4M/8M":"عالية","8M/16M":"عالية جداً"};
+    text("status-speed",item ? item.name : (Object.prototype.hasOwnProperty.call(legacyNames,speed) ? legacyNames[speed] : "حسب الاشتراك"));
+    text("status-message","");
     startStream(false);
     schedulePoll();
   }
@@ -255,7 +271,7 @@
     finally { state.polling=false; if(state.resumePending && !state.suspended && !document.hidden) refreshStatus(); }
   }
   async function bootstrap() {
-    if(preview) { notice("معاينة نسخة 2027: تسجيل الدخول والرصيد بيانات تجريبية فقط، ولا ينشئان اتصالاً بالإنترنت."); return true; }
+    if(preview) { notice(""); return true; }
     if(localFile) { notice("أنت تفتح ملفاً محلياً للعرض. تسجيل الدخول الحقيقي يتم من صفحة الشبكة على الميكروتك؛ هذا الملف لا يختبر صحة الكرت."); return false; }
     try {
       var data=await request(state.loginUrl);
@@ -282,7 +298,7 @@
     try {
       if(preview) {
         state.username=username;
-        showStatus({username:username,ip:"192.0.2.27",uptime:"24m",remainingTime:"2h30m",bytesOut:"134217728",bytesIn:"12582912",remainingData:"939524096",domain:state.selectedSpeed});
+        showStatus({username:username,uptime:"24m",remainingTime:"2h30m",bytesOut:"134217728",bytesIn:"12582912",remainingData:"939524096",domain:state.selectedSpeed});
         return;
       }
       await ready;
@@ -429,15 +445,21 @@
   }
   document.addEventListener("click",function (event) {
     var link=event.target.closest ? event.target.closest('a[href^="#"]') : null;
+    if(link && link.id==="stream-link" && !state.loggedIn) { event.preventDefault(); closePanels(); $("username").focus(); return; }
     if(link) { panelOpener=link; revealSection(link.getAttribute("href")); }
   });
   window.addEventListener("hashchange",function () { if(location.hash) revealSection(location.hash); else closePanels(); });
   document.addEventListener("keydown",function (event) { if(event.key==="Escape" && document.body.classList.contains("panel-view")) backToPortal(); });
   revealSection(location.hash);
-  document.addEventListener("visibilitychange",function () { if(document.hidden){state.epoch++;stopPolling();stopCamera();stopStream();}else if(state.loggedIn) {state.resumePending=true;refreshStatus();} });
+  function resumeSession() {
+    if(!state.loggedIn) return;
+    if(preview) startStream(false);
+    else {state.resumePending=true;refreshStatus();}
+  }
+  document.addEventListener("visibilitychange",function () { if(document.hidden){state.epoch++;stopPolling();stopCamera();stopStream();}else resumeSession(); });
   window.addEventListener("pagehide",function () {state.suspended=true;state.epoch++;stopPolling();stopCamera();stopStream();});
-  window.addEventListener("pageshow",function (event) { state.suspended=false; if(event.persisted && state.loggedIn) {state.resumePending=true;refreshStatus();} });
+  window.addEventListener("pageshow",function (event) { state.suspended=false; if(event.persisted) resumeSession(); });
   window.addEventListener("offline",function () { stopStream(); notice("فقد الجهاز اتصاله بالشبكة. تأكد من تشغيل الواي فاي."); });
-  window.addEventListener("online",function () { if(state.loggedIn) refreshStatus(); });
+  window.addEventListener("online",resumeSession);
   ready=bootstrap();
 })();
